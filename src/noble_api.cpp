@@ -4,6 +4,9 @@ bool NobleApi::ready = false;
 Security *NobleApi::sec = nullptr;
 WebSocketsServer *NobleApi::ws = nullptr;
 Challenge NobleApi::challenges[WEBSOCKETS_SERVER_CLIENT_MAX];
+uint32_t NobleApi::clientConnectTime[WEBSOCKETS_SERVER_CLIENT_MAX];
+QueueHandle_t NobleApi::bleEventQueue = nullptr;
+volatile bool NobleApi::hasAuthClient = false;
 PeripheralClient NobleApi::peripheralConnections[MAX_CLIENT_CONNECTIONS];
 uint8_t NobleApi::activeConnections = 0;
 
@@ -39,7 +42,11 @@ bool NobleApi::init()
   for (auto i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++)
   {
     clearChallenge(challenges[i]);
+    clientConnectTime[i] = 0;
   }
+
+  bleEventQueue = xQueueCreate(BLE_EVENT_QUEUE_SIZE, sizeof(BleEvent *));
+  hasAuthClient = false;
 
   // instantiate security module
   sec = new Security(GwSettings::getAes());
@@ -67,9 +74,101 @@ void NobleApi::loop()
 {
   if (ready)
   {
+    BLEApi::loop();
+    processBleEvents();
     // Process websocket events
     ws->loop();
-    // TODO: disconnect clients that did not authenticate in a resonable timeframe
+
+    // Disconnect clients that did not authenticate in time
+    uint32_t now = millis();
+    for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++)
+    {
+      if (clientConnectTime[i] != 0 && !isEmptyChallenge(challenges[i]) && ws->clientIsConnected(i))
+      {
+        if ((now - clientConnectTime[i]) > AUTH_TIMEOUT_MS)
+        {
+          Serial.printf("[%u] Auth timeout, disconnecting\n", i);
+          ws->disconnect(i);
+          clientConnectTime[i] = 0;
+        }
+      }
+    }
+  }
+}
+
+void NobleApi::updateHasAuthClient()
+{
+  bool found = false;
+  for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++)
+  {
+    if (ws->clientIsConnected(i) && isEmptyChallenge(challenges[i]))
+    {
+      found = true;
+      break;
+    }
+  }
+  hasAuthClient = found;
+}
+
+void NobleApi::processBleEvents()
+{
+  if (bleEventQueue == nullptr)
+  {
+    return;
+  }
+
+  BleEvent *evt = nullptr;
+  uint8_t processed = 0;
+  while (processed < 16 && xQueueReceive(bleEventQueue, &evt, 0) == pdTRUE)
+  {
+    processed++;
+    if (evt == nullptr)
+    {
+      continue;
+    }
+
+    switch (evt->type)
+    {
+    case BLE_EVT_DISCOVER:
+      handleDiscoverEvent(evt);
+      break;
+    case BLE_EVT_DISCONNECTED:
+    {
+      uint8_t client = getClient(evt->id);
+      if (client != INVALID_CLIENT)
+      {
+        sendDisconnected(client, evt->id);
+        delClient(evt->id);
+      }
+      break;
+    }
+    case BLE_EVT_NOTIFICATION:
+    {
+      uint8_t client = getClient(evt->id);
+      if (client != INVALID_CLIENT)
+      {
+        std::string dataStr;
+        if (evt->data != nullptr && evt->dataLen > 0)
+        {
+          dataStr.assign((const char *)evt->data, evt->dataLen);
+        }
+        sendCharacteristicValue(
+            client,
+            evt->id,
+            std::string(evt->serviceUuid),
+            std::string(evt->characteristicUuid),
+            dataStr,
+            evt->isNotify);
+      }
+      break;
+    }
+    }
+
+    if (evt->data != nullptr)
+    {
+      free(evt->data);
+    }
+    delete evt;
   }
 }
 
@@ -127,13 +226,13 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
 {
   if (type == WStype_DISCONNECTED)
   {
+    clientConnectTime[client] = 0;
     clientDisconnectCleanup(client);
+    updateHasAuthClient();
     Serial.printf("[%u] Disconnected!\n", client);
     if (ws->connectedClients() == 0)
     {
       BLEApi::stopScan();
-      // just do a restart to cleanup everything for now
-      // ESP.restart();
     }
     meminfo();
   }
@@ -142,9 +241,11 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
     meminfo();
     IPAddress ip = ws->remoteIP(client);
     Serial.printf("[%u] Connected from %d.%d.%d.%d url: %s\n", client, ip[0], ip[1], ip[2], ip[3], payload);
+    clientConnectTime[client] = millis();
     // Generate IV and send auth request
     initClient(client);
     sendAuthMessage(client);
+    updateHasAuthClient();
   }
   else if (type == WStype_TEXT)
   {
@@ -175,7 +276,7 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
           if (strcmp(action, "auth") == 0)
           {
             const char *response = command["response"];
-            if (strlen(response) > 0)
+            if (response != nullptr && strlen(response) > 0)
             {
               checkAuth(client, response);
             }
@@ -238,7 +339,15 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
               // actions that require a connection
               else if (clientConnected(client, peripheralUuid))
               {
-                if (strcmp(action, "discoverServices") == 0)
+                if (strcmp(action, "disconnect") == 0)
+                {
+                  if (!BLEApi::disconnect(peripheralUuid))
+                  {
+                    delClient(peripheralUuid);
+                    sendDisconnected(client, peripheralUuid);
+                  }
+                }
+                else if (strcmp(action, "discoverServices") == 0)
                 {
                   std::vector<NimBLERemoteService *> *services = BLEApi::discoverServices(peripheralUuid);
                   if (services != nullptr)
@@ -272,17 +381,20 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
                   std::string serviceUuid = command["serviceUuid"];
                   std::string characteristicUuid = command["characteristicUuid"];
                   std::string dataHex = command["data"];
-                  size_t length = dataHex.length() / 2;
-                  uint8_t data[length];
-                  sec->fromHex(dataHex.c_str(), length * 2, data);
-                  bool withoutResponse = command["withoutResponse"];
-                  if (BLEApi::writeCharacteristic(peripheralUuid, serviceUuid, characteristicUuid, data, length, withoutResponse))
-                  { // success
-                    sendCharacteristicWrite(client, peripheralUuid, serviceUuid, characteristicUuid);
-                  }
-                  else
-                  { // failed
-                    sendCharacteristicWrite(client, peripheralUuid, serviceUuid, characteristicUuid);
+                  if (dataHex.length() >= 2 && dataHex.length() <= 512 && (dataHex.length() % 2 == 0))
+                  {
+                    size_t dataLen = dataHex.length() / 2;
+                    uint8_t data[dataLen];
+                    sec->fromHex(dataHex.c_str(), dataLen * 2, data);
+                    bool withoutResponse = command["withoutResponse"];
+                    if (BLEApi::writeCharacteristic(peripheralUuid, serviceUuid, characteristicUuid, data, dataLen, withoutResponse))
+                    { // success
+                      sendCharacteristicWrite(client, peripheralUuid, serviceUuid, characteristicUuid);
+                    }
+                    else
+                    { // failed
+                      sendCharacteristicWrite(client, peripheralUuid, serviceUuid, characteristicUuid);
+                    }
                   }
                 }
                 else if (strcmp(action, "notify") == 0)
@@ -322,15 +434,78 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
 
 void NobleApi::onBLEDeviceFound(NimBLEAdvertisedDevice *advertisedDevice, BLEPeripheralID id)
 {
+  if (!hasAuthClient || bleEventQueue == nullptr || advertisedDevice == nullptr)
+  {
+    return;
+  }
+  if (uxQueueSpacesAvailable(bleEventQueue) <= BLE_EVENT_DISCOVER_MIN_FREE)
+  {
+    return;
+  }
+
+  BleEvent *evt = new BleEvent();
+  if (evt == nullptr)
+  {
+    return;
+  }
+  memset(evt, 0, sizeof(BleEvent));
+  evt->type = BLE_EVT_DISCOVER;
+  evt->id = id;
+  evt->addressType = advertisedDevice->getAddressType();
+  evt->rssi = advertisedDevice->getRSSI();
+
+  std::string addr = advertisedDevice->getAddress().toString();
+  snprintf(evt->address, sizeof(evt->address), "%s", addr.c_str());
+
+  std::string name = advertisedDevice->getName();
+  snprintf(evt->localName, sizeof(evt->localName), "%s", name.c_str());
+
+  if (advertisedDevice->haveTXPower())
+  {
+    evt->haveTxPower = true;
+    evt->txPower = advertisedDevice->getTXPower();
+  }
+  if (advertisedDevice->haveServiceUUID())
+  {
+    std::string svc = advertisedDevice->getServiceUUID().toString();
+    snprintf(evt->serviceUuid, sizeof(evt->serviceUuid), "%s", svc.c_str());
+  }
+  if (advertisedDevice->haveManufacturerData())
+  {
+    std::string mfg = advertisedDevice->getManufacturerData();
+    size_t copyLen = mfg.length() <= 128 ? mfg.length() : 128;
+    if (copyLen > 0)
+    {
+      evt->data = (uint8_t *)malloc(copyLen);
+      if (evt->data != nullptr)
+      {
+        memcpy(evt->data, mfg.data(), copyLen);
+        evt->dataLen = copyLen;
+      }
+    }
+  }
+
+  if (xQueueSend(bleEventQueue, &evt, 0) != pdTRUE)
+  {
+    if (evt->data != nullptr)
+    {
+      free(evt->data);
+    }
+    delete evt;
+  }
+}
+
+void NobleApi::handleDiscoverEvent(const BleEvent *evt)
+{
   StaticJsonDocument<1024> command;
   command["type"] = "discover";
-  command["peripheralUuid"] = BLEApi::idToString(id);
-  command["address"] = advertisedDevice->getAddress().toString();
-  if (advertisedDevice->getAddressType() == BLE_ADDR_PUBLIC || advertisedDevice->getAddressType() == BLE_ADDR_PUBLIC_ID)
+  command["peripheralUuid"] = BLEApi::idToString(evt->id);
+  command["address"] = evt->address;
+  if (evt->addressType == BLE_ADDR_PUBLIC || evt->addressType == BLE_ADDR_PUBLIC_ID)
   {
     command["addressType"] = "public";
   }
-  else if (advertisedDevice->getAddressType() == BLE_ADDR_RANDOM || advertisedDevice->getAddressType() == BLE_ADDR_RANDOM_ID)
+  else if (evt->addressType == BLE_ADDR_RANDOM || evt->addressType == BLE_ADDR_RANDOM_ID)
   {
     command["addressType"] = "random";
   }
@@ -339,22 +514,21 @@ void NobleApi::onBLEDeviceFound(NimBLEAdvertisedDevice *advertisedDevice, BLEPer
     command["addressType"] = "unknown";
   }
   command["connectable"] = "true";
-  command["rssi"] = advertisedDevice->getRSSI();
-  command["advertisement"]["localName"] = advertisedDevice->getName();
-  if (advertisedDevice->haveTXPower())
+  command["rssi"] = evt->rssi;
+  command["advertisement"]["localName"] = evt->localName;
+  if (evt->haveTxPower)
   {
-    command["advertisement"]["txPowerLevel"] = advertisedDevice->getTXPower();
+    command["advertisement"]["txPowerLevel"] = evt->txPower;
   }
-  if (advertisedDevice->haveServiceUUID())
+  if (evt->serviceUuid[0] != '\0')
   {
     JsonArray serviceUuids = command["advertisement"].createNestedArray("serviceUuids");
-    serviceUuids.add(advertisedDevice->getServiceUUID().toString());
+    serviceUuids.add(evt->serviceUuid);
   }
-  if (advertisedDevice->haveManufacturerData())
+  if (evt->data != nullptr && evt->dataLen > 0)
   {
-    char manufacturerData[advertisedDevice->getManufacturerData().length() * 2 + 1];
-    sec->toHex((uint8_t *)advertisedDevice->getManufacturerData().data(), advertisedDevice->getManufacturerData().length(), manufacturerData);
-    manufacturerData[advertisedDevice->getManufacturerData().length() * 2 + 1] = '\0';
+    char manufacturerData[evt->dataLen * 2 + 1];
+    sec->toHex(evt->data, evt->dataLen, manufacturerData);
     command["advertisement"]["manufacturerData"] = manufacturerData;
   }
 
@@ -364,26 +538,62 @@ void NobleApi::onBLEDeviceFound(NimBLEAdvertisedDevice *advertisedDevice, BLEPer
 
 void NobleApi::onBLEDeviceDisconnected(BLEPeripheralID id)
 {
-  uint8_t client = getClient(id);
-  if (client != INVALID_CLIENT)
+  if (bleEventQueue == nullptr)
   {
-    sendDisconnected(client, id);
-    delClient(id);
+    return;
+  }
+
+  BleEvent *evt = new BleEvent();
+  if (evt == nullptr)
+  {
+    return;
+  }
+  memset(evt, 0, sizeof(BleEvent));
+  evt->type = BLE_EVT_DISCONNECTED;
+  evt->id = id;
+
+  if (xQueueSend(bleEventQueue, &evt, 0) != pdTRUE)
+  {
+    delete evt;
   }
 }
 
 void NobleApi::onCharacteristicNotification(BLEPeripheralID id, std::string service, std::string characteristic, std::string data, bool isNotify)
 {
-  uint8_t client = getClient(id);
-  if (client != INVALID_CLIENT)
+  if (bleEventQueue == nullptr)
   {
-    sendCharacteristicValue(
-        client,
-        id,
-        service,
-        characteristic,
-        data,
-        isNotify);
+    return;
+  }
+
+  BleEvent *evt = new BleEvent();
+  if (evt == nullptr)
+  {
+    return;
+  }
+  memset(evt, 0, sizeof(BleEvent));
+  evt->type = BLE_EVT_NOTIFICATION;
+  evt->id = id;
+  evt->isNotify = isNotify;
+  snprintf(evt->serviceUuid, sizeof(evt->serviceUuid), "%s", service.c_str());
+  snprintf(evt->characteristicUuid, sizeof(evt->characteristicUuid), "%s", characteristic.c_str());
+
+  if (data.length() > 0)
+  {
+    evt->data = (uint8_t *)malloc(data.length());
+    if (evt->data != nullptr)
+    {
+      memcpy(evt->data, data.data(), data.length());
+      evt->dataLen = data.length();
+    }
+  }
+
+  if (xQueueSend(bleEventQueue, &evt, 0) != pdTRUE)
+  {
+    if (evt->data != nullptr)
+    {
+      free(evt->data);
+    }
+    delete evt;
   }
 }
 
@@ -394,9 +604,9 @@ void NobleApi::initClient(uint8_t client)
 
 void NobleApi::checkAuth(uint8_t client, const char *response)
 {
-  // check response length
+  // check response length (hex-encoded AES blocks)
   const size_t responseLength = strlen(response);
-  if (responseLength % BLOCK_SIZE == 0)
+  if (responseLength > 0 && responseLength <= 128 && (responseLength % (BLOCK_SIZE * 2) == 0))
   {
     if (!isEmptyChallenge(challenges[client]))
     {
@@ -410,6 +620,8 @@ void NobleApi::checkAuth(uint8_t client, const char *response)
       if (strcmp((char *)decryptedResponse, "admin:admin") == 0)
       {
         clearChallenge(challenges[client]);
+        clientConnectTime[client] = 0;
+        updateHasAuthClient();
         sendState(client);
       }
       else
@@ -424,28 +636,33 @@ void NobleApi::checkAuth(uint8_t client, const char *response)
 
 void NobleApi::sendJsonMessage(JsonDocument &command, const uint8_t client)
 {
-  size_t messageLength = measureJson(command) + 1;
-  // Serial.println(messageLength);
-  char buffer[messageLength];
-  // String buffer;
-  serializeJson(command, buffer, messageLength);
-  buffer[messageLength] = '\0';
+  size_t jsonLength = measureJson(command);
+  char *buffer = (char *)malloc(jsonLength + 1);
+  if (buffer == nullptr)
+  {
+    command.clear();
+    return;
+  }
+  size_t written = serializeJson(command, buffer, jsonLength + 1);
+  buffer[written] = '\0';
   command.clear();
-  // ESP_LOG_BUFFER_HEXDUMP("Send", buffer, messageLength, esp_log_level_t::ESP_LOG_INFO);
-  // Serial.printf("[%u] sent Text: %s\n", client, buffer);
-  ws->sendTXT(client, buffer);
-  command.clear();
+  ws->sendTXT(client, buffer, written);
+  free(buffer);
 }
 
 void NobleApi::sendJsonMessage(JsonDocument &command)
 {
-  size_t messageLength = measureJson(command) + 1;
-  char buffer[messageLength];
-  serializeJson(command, buffer, messageLength);
-  buffer[messageLength] = '\0';
+  size_t jsonLength = measureJson(command);
+  char *buffer = (char *)malloc(jsonLength + 1);
+  if (buffer == nullptr)
+  {
+    command.clear();
+    return;
+  }
+  size_t written = serializeJson(command, buffer, jsonLength + 1);
+  buffer[written] = '\0';
   command.clear();
 
-  std::map<uint32_t, std::string>::iterator it;
   for (uint8_t client = 0; client < WEBSOCKETS_SERVER_CLIENT_MAX; client++)
   {
     if (ws->clientIsConnected(client))
@@ -453,13 +670,11 @@ void NobleApi::sendJsonMessage(JsonDocument &command)
       // only send to auth clients
       if (isEmptyChallenge(challenges[client]))
       {
-        // ESP_LOG_BUFFER_HEXDUMP("Send", buffer, messageLength, esp_log_level_t::ESP_LOG_INFO);
-        // Serial.printf("[%u] sent Text: %s\n", client, buffer);
-        // TODO: use service filter in case of discovery events
-        ws->sendTXT(client, buffer);
+        ws->sendTXT(client, buffer, written);
       }
     }
   }
+  free(buffer);
 }
 
 void NobleApi::sendAuthMessage(const uint8_t client)
@@ -647,7 +862,7 @@ uint8_t NobleApi::getClient(BLEPeripheralID id)
   {
     for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
     {
-      if (peripheralConnections[i].id == id)
+      if (peripheralConnections[i].client != INVALID_CLIENT && peripheralConnections[i].id == id)
       {
         return peripheralConnections[i].client;
       }
@@ -662,7 +877,7 @@ void NobleApi::delClient(BLEPeripheralID id)
   {
     for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
     {
-      if (peripheralConnections[i].id == id)
+      if (peripheralConnections[i].client != INVALID_CLIENT && peripheralConnections[i].id == id)
       {
         peripheralConnections[i].client = INVALID_CLIENT;
         activeConnections--;

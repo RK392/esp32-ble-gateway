@@ -1,5 +1,4 @@
 #include "ble_api.h"
-// #include <freertos/FreeRTOS.h>
 
 bool BLEApi::_isReady = false;
 bool BLEApi::_isScanning = false;
@@ -10,7 +9,11 @@ BLEDeviceEvent BLEApi::_cbOnDeviceDisconnected = nullptr;
 BLECharacteristicNotification BLEApi::_cbOnCharacteristicNotification = nullptr;
 BLEAdvertisedDeviceCallbacks *BLEApi::_advertisedDeviceCallback = nullptr;
 BLEClientCallbacks *BLEApi::_clientCallback = nullptr;
-std::map<BLEPeripheralID, uint8_t> BLEApi::addressTypes;
+AddressTypeEntry BLEApi::addressTypes[MAX_ADDRESS_TYPES];
+portMUX_TYPE BLEApi::addressTypesMux = portMUX_INITIALIZER_UNLOCKED;
+SemaphoreHandle_t BLEApi::connMutex = nullptr;
+NimBLEClient *BLEApi::pendingDeleteClients[MAX_CLIENT_CONNECTIONS * 2];
+uint8_t BLEApi::pendingDeleteCount = 0;
 BLEConnection BLEApi::connections[MAX_CLIENT_CONNECTIONS];
 uint8_t BLEApi::activeConnections = 0;
 
@@ -37,9 +40,6 @@ public:
     Serial.printf("***** Disconnected from ==%s==\n", pClient->getPeerAddress().toString().c_str());
     BLEApi::_onDeviceInteractionProxy(id, false);
   }
-
-private:
-  std::string peripheralUuid;
 };
 
 /**
@@ -49,17 +49,88 @@ void BLEApi::init()
 {
   if (!_isReady)
   {
+    if (connMutex == nullptr)
+    {
+      connMutex = xSemaphoreCreateMutex();
+    }
+    for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
+    {
+      connections[i].device = nullptr;
+    }
+    for (auto i = 0; i < MAX_ADDRESS_TYPES; i++)
+    {
+      addressTypes[i].valid = false;
+      addressTypes[i].type = BLE_ADDR_PUBLIC;
+      addressTypes[i].lastSeen = 0;
+    }
+    for (auto i = 0; i < MAX_CLIENT_CONNECTIONS * 2; i++)
+    {
+      pendingDeleteClients[i] = nullptr;
+    }
+    pendingDeleteCount = 0;
+    activeConnections = 0;
+
     esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
     NimBLEDevice::init("ESP32BLEGW");
     bleScan = NimBLEDevice::getScan();
     _advertisedDeviceCallback = new myAdvertisedDeviceCallbacks();
     bleScan->setAdvertisedDeviceCallbacks(_advertisedDeviceCallback, true);
-    bleScan->setInterval(1250); // 1349
-    bleScan->setWindow(650);    // 449
+    // Callback-only mode: do not retain NimBLEAdvertisedDevice objects in RAM
+    bleScan->setMaxResults(0);
+    // 45ms window inside 100ms interval fits cleanly between WiFi beacons on ESP32-C3
+    bleScan->setInterval(100);
+    bleScan->setWindow(45);
     _clientCallback = new myClientCallbacks();
-    // TODO: maybe do some pre-descovery to get address types of devices around us
-    // in case ESP was rebooted and clients try to connect before doing a scan
     _isReady = true;
+  }
+}
+
+/**
+ * Safely free disconnected NimBLEClient objects from the Arduino loop task
+ * (never inside NimBLE's host task disconnect callback).
+ */
+void BLEApi::loop()
+{
+  if (!_isReady || connMutex == nullptr)
+  {
+    return;
+  }
+
+  NimBLEClient *toDelete[MAX_CLIENT_CONNECTIONS * 2];
+  uint8_t deleteCount = 0;
+
+  if (xSemaphoreTake(connMutex, pdMS_TO_TICKS(10)) == pdTRUE)
+  {
+    uint8_t writeIdx = 0;
+    for (uint8_t i = 0; i < pendingDeleteCount; i++)
+    {
+      NimBLEClient *client = pendingDeleteClients[i];
+      if (client == nullptr)
+      {
+        continue;
+      }
+      if (!client->isConnected())
+      {
+        toDelete[deleteCount++] = client;
+      }
+      else
+      {
+        pendingDeleteClients[writeIdx++] = client;
+      }
+    }
+    for (uint8_t i = writeIdx; i < pendingDeleteCount; i++)
+    {
+      pendingDeleteClients[i] = nullptr;
+    }
+    pendingDeleteCount = writeIdx;
+    xSemaphoreGive(connMutex);
+  }
+
+  for (uint8_t i = 0; i < deleteCount; i++)
+  {
+    Serial.println("Deallocating BLE client");
+    NimBLEDevice::deleteClient(toDelete[i]);
+    meminfo();
   }
 }
 
@@ -82,11 +153,15 @@ bool BLEApi::startScan(uint32_t duration, bool active)
   {
     return false;
   }
-  _isScanning = true;
-  Serial.println("BLE Scan started");
   bleScan->setActiveScan(active);
-  bleScan->start(duration, _onScanFinished, true);
-  return true;
+  if (bleScan->start(duration, _onScanFinished, true))
+  {
+    _isScanning = true;
+    Serial.println("BLE Scan started");
+    return true;
+  }
+  Serial.println("BLE Scan failed to start");
+  return false;
 }
 
 /**
@@ -99,7 +174,7 @@ bool BLEApi::stopScan()
     bleScan->stop(); // this does not call the callback onScanFinished
     bleScan->clearResults();
     _isScanning = false;
-    vTaskDelay(100 / portTICK_PERIOD_MS);
+    vTaskDelay(50 / portTICK_PERIOD_MS);
     Serial.println("BLE Scan stopped");
     return true;
   }
@@ -131,93 +206,83 @@ void BLEApi::onCharacteristicNotification(BLECharacteristicNotification cb)
 
 /**
  * Connect to a device
- * @param address device address
+ * @param id device ID (reversed MAC)
  */
 bool BLEApi::connect(BLEPeripheralID id)
 {
-  NimBLEClient *peripheral = getConnection(id);
-  if (peripheral != nullptr)
+  NimBLEClient *existing = getConnection(id);
+  if (existing != nullptr)
   {
-    return true;
+    if (existing->isConnected())
+    {
+      return true;
+    }
   }
   BLEApi::stopScan();
 
-  // get MAC address from id
-  NimBLEAddress address = addressFromId(id);
+  uint8_t addrType = BLE_ADDR_PUBLIC;
+  bool knownType = getAddressType(id, addrType);
 
   bool connected = false;
-  int8_t retry = 5;
+  int8_t retry = 2;
   log_i("Connect attempt start");
-  peripheral = NimBLEDevice::createClient();
-  peripheral->setConnectTimeout(10);
+  NimBLEClient *peripheral = NimBLEDevice::createClient();
+  if (peripheral == nullptr)
+  {
+    log_e("Failed to allocate NimBLEClient");
+    return false;
+  }
+  peripheral->setConnectTimeout(5);
   do
   {
-    // TODO: sometimes the connect fails and remains hanging in the semaphore, patch BLE lib ?
-    // ----------------------------
-    // Connect attempt start
-    // lld_pdu_get_tx_flush_nb HCI packet count mismatch (0, 1)
-    // [E][BLEClient.cpp:214] gattClientEventHandler(): Failed to connect, status=Unknown ESP_ERR error
-    // Retry connection in 1s
-    // ----------------------------
+    uint8_t tryType = knownType ? addrType : ((retry == 2) ? BLE_ADDR_PUBLIC : BLE_ADDR_RANDOM);
+    NimBLEAddress address = addressFromId(id, tryType);
     connected = peripheral->connect(address);
-    // Serial.println("Connect attempt ended");
     retry--;
     if (connected)
     {
+      setAddressType(id, tryType);
       peripheral->setClientCallbacks(_clientCallback);
-    }
-    else
-    {
-      // log_d("Removing peripheral");
-      // delete peripheral;
-      if (retry > 0)
+      if (connMutex != nullptr && xSemaphoreTake(connMutex, pdMS_TO_TICKS(100)) == pdTRUE)
       {
-        log_i("Retry connection in 1s");
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+        addConnection_locked(id, peripheral);
+        xSemaphoreGive(connMutex);
       }
+      log_i("Connected to [%s][%d]\n", address.toString().c_str(), retry);
+    }
+    else if (retry > 0)
+    {
+      log_i("Retry connection in 500ms");
+      vTaskDelay(500 / portTICK_PERIOD_MS);
     }
   } while (!connected && retry > 0);
-  if (connected)
-  {
-    log_i("Connected to [%s][%d]\n", address.toString().c_str(), retry);
-    addConnection(id, peripheral);
-  }
-  else
+
+  if (!connected)
   {
     log_d("Removing peripheral");
     NimBLEDevice::deleteClient(peripheral);
-    log_e("Could not connect to [%s][%d]\n", address.toString().c_str(), retry);
+    log_e("Could not connect to [%s]\n", idToString(id).c_str());
   }
   return connected;
 }
 
 bool BLEApi::disconnect(BLEPeripheralID id)
 {
-
   NimBLEClient *peripheral = getConnection(id);
-  if (peripheral != nullptr)
+  if (peripheral != nullptr && peripheral->isConnected())
   {
-    if (peripheral->isConnected())
-    {
-      meminfo();
-      peripheral->disconnect();
-      // vTaskDelay(3000 / portTICK_PERIOD_MS);
-      // delete peripheral;
-      // meminfo();
-    }
+    meminfo();
+    peripheral->disconnect();
+    return true;
   }
-  return true;
+  return false;
 }
 
 std::vector<NimBLERemoteService *> *BLEApi::discoverServices(BLEPeripheralID id)
 {
   NimBLEClient *peripheral = getConnection(id);
-  if (peripheral)
+  if (peripheral != nullptr && peripheral->isConnected())
   {
-    if (!peripheral->isConnected())
-    {
-      return nullptr;
-    }
     return peripheral->getServices(true);
   }
   return nullptr;
@@ -226,19 +291,12 @@ std::vector<NimBLERemoteService *> *BLEApi::discoverServices(BLEPeripheralID id)
 std::vector<NimBLERemoteCharacteristic *> *BLEApi::discoverCharacteristics(BLEPeripheralID id, std::string service)
 {
   NimBLEClient *peripheral = getConnection(id);
-  if (peripheral)
+  if (peripheral != nullptr && peripheral->isConnected())
   {
-    if (!peripheral->isConnected())
-    {
-      return nullptr;
-    }
     NimBLERemoteService *remoteService = peripheral->getService(BLEUUID(service));
     if (remoteService != nullptr)
     {
       return remoteService->getCharacteristics(true);
-      // std::map<std::string, BLERemoteCharacteristic *> *characteristics;
-      // characteristics = remoteService->getCharacteristics();
-      // return characteristics;
     }
   }
   return nullptr;
@@ -247,17 +305,13 @@ std::vector<NimBLERemoteCharacteristic *> *BLEApi::discoverCharacteristics(BLEPe
 std::string BLEApi::readCharacteristic(BLEPeripheralID id, std::string service, std::string characteristic)
 {
   NimBLEClient *peripheral = getConnection(id);
-  if (peripheral != nullptr)
+  if (peripheral != nullptr && peripheral->isConnected())
   {
-    if (!peripheral->isConnected())
-    {
-      return "";
-    }
     NimBLERemoteService *remoteService = peripheral->getService(BLEUUID(service));
     if (remoteService != nullptr)
     {
       NimBLERemoteCharacteristic *remoteCharacteristic = remoteService->getCharacteristic(BLEUUID(characteristic));
-      if (remoteCharacteristic->canRead())
+      if (remoteCharacteristic != nullptr && remoteCharacteristic->canRead())
       {
         return remoteCharacteristic->readValue();
       }
@@ -269,26 +323,23 @@ std::string BLEApi::readCharacteristic(BLEPeripheralID id, std::string service, 
 bool BLEApi::notifyCharacteristic(BLEPeripheralID id, std::string service, std::string characteristic, bool notify)
 {
   NimBLEClient *peripheral = getConnection(id);
-  if (peripheral != nullptr)
+  if (peripheral != nullptr && peripheral->isConnected())
   {
-    if (peripheral->isConnected())
+    NimBLERemoteService *remoteService = peripheral->getService(BLEUUID(service));
+    if (remoteService != nullptr)
     {
-      NimBLERemoteService *remoteService = peripheral->getService(BLEUUID(service));
-      if (remoteService != nullptr)
+      NimBLERemoteCharacteristic *remoteCharacteristic = remoteService->getCharacteristic(BLEUUID(characteristic));
+      if (remoteCharacteristic != nullptr && remoteCharacteristic->canNotify())
       {
-        NimBLERemoteCharacteristic *remoteCharacteristic = remoteService->getCharacteristic(BLEUUID(characteristic));
-        if (remoteCharacteristic->canNotify())
+        if (notify)
         {
-          if (notify)
-          {
-            remoteCharacteristic->subscribe(true, _onCharacteristicNotification);
-          }
-          else
-          {
-            remoteCharacteristic->unsubscribe();
-          }
-          return true;
+          remoteCharacteristic->subscribe(true, _onCharacteristicNotification);
         }
+        else
+        {
+          remoteCharacteristic->unsubscribe();
+        }
+        return true;
       }
     }
   }
@@ -298,19 +349,16 @@ bool BLEApi::notifyCharacteristic(BLEPeripheralID id, std::string service, std::
 bool BLEApi::writeCharacteristic(BLEPeripheralID id, std::string service, std::string characteristic, uint8_t *data, size_t length, bool withoutResponse)
 {
   NimBLEClient *peripheral = getConnection(id);
-  if (peripheral != nullptr)
+  if (peripheral != nullptr && peripheral->isConnected())
   {
-    if (peripheral->isConnected())
+    NimBLERemoteService *remoteService = peripheral->getService(BLEUUID(service));
+    if (remoteService != nullptr)
     {
-      NimBLERemoteService *remoteService = peripheral->getService(BLEUUID(service));
-      if (remoteService != nullptr)
+      NimBLERemoteCharacteristic *remoteCharacteristic = remoteService->getCharacteristic(BLEUUID(characteristic));
+      if (remoteCharacteristic != nullptr && (remoteCharacteristic->canWrite() || remoteCharacteristic->canWriteNoResponse()))
       {
-        NimBLERemoteCharacteristic *remoteCharacteristic = remoteService->getCharacteristic(BLEUUID(characteristic));
-        if (remoteCharacteristic->canWrite() || remoteCharacteristic->canWriteNoResponse())
-        {
-          remoteCharacteristic->writeValue(data, length, !withoutResponse);
-          return true;
-        }
+        remoteCharacteristic->writeValue(data, length, !withoutResponse);
+        return true;
       }
     }
   }
@@ -322,15 +370,17 @@ bool BLEApi::writeCharacteristic(BLEPeripheralID id, std::string service, std::s
  */
 void BLEApi::_onDeviceFoundProxy(NimBLEAdvertisedDevice *advertisedDevice)
 {
-  addressTypes[idFromAddress(advertisedDevice->getAddress())] = advertisedDevice->getAddressType();
+  BLEPeripheralID id = idFromAddress(advertisedDevice->getAddress());
+  setAddressType(id, advertisedDevice->getAddressType());
   if (_cbOnDeviceFound)
   {
-    _cbOnDeviceFound(advertisedDevice, idFromAddress(advertisedDevice->getAddress()));
+    _cbOnDeviceFound(advertisedDevice, id);
   }
 }
 
 /**
  * DO NOT USE: Proxy method for setting up the ESP32 BLEDevice connect and disconnect events
+ * Runs on the NimBLE host task — must not block or call deleteClient().
  */
 void BLEApi::_onDeviceInteractionProxy(BLEPeripheralID id, bool connected)
 {
@@ -345,19 +395,25 @@ void BLEApi::_onDeviceInteractionProxy(BLEPeripheralID id, bool connected)
   else
   {
     Serial.println("***** Disconnect ACK");
-    NimBLEClient *peripheral = getConnection(id);
-    if (peripheral != nullptr)
+    bool hadConnection = false;
+    if (connMutex != nullptr && xSemaphoreTake(connMutex, pdMS_TO_TICKS(50)) == pdTRUE)
     {
-      peripheral->setClientCallbacks(nullptr);
-      delConnection(id);
-      if (_cbOnDeviceDisconnected != nullptr)
+      NimBLEClient *peripheral = getConnection_locked(id);
+      if (peripheral != nullptr)
       {
-        _cbOnDeviceDisconnected(id);
+        hadConnection = true;
+        peripheral->setClientCallbacks(nullptr);
+        delConnection_locked(id);
+        if (pendingDeleteCount < MAX_CLIENT_CONNECTIONS * 2)
+        {
+          pendingDeleteClients[pendingDeleteCount++] = peripheral;
+        }
       }
-      vTaskDelay(1000 / portTICK_PERIOD_MS);
-      Serial.println("Dealocating memory");
-      NimBLEDevice::deleteClient(peripheral);
-      meminfo();
+      xSemaphoreGive(connMutex);
+    }
+    if (hadConnection && _cbOnDeviceDisconnected != nullptr)
+    {
+      _cbOnDeviceDisconnected(id);
     }
   }
 }
@@ -371,11 +427,18 @@ void BLEApi::_onScanFinished(BLEScanResults results)
 
 void BLEApi::_onCharacteristicNotification(NimBLERemoteCharacteristic *characteristic, uint8_t *data, size_t length, bool isNotify)
 {
-  if (_cbOnCharacteristicNotification != nullptr)
+  if (_cbOnCharacteristicNotification != nullptr && characteristic != nullptr)
   {
-    // patch required, see https://github.com/espressif/arduino-esp32/issues/3367
     NimBLERemoteService *service = characteristic->getRemoteService();
+    if (service == nullptr)
+    {
+      return;
+    }
     NimBLEClient *client = service->getClient();
+    if (client == nullptr)
+    {
+      return;
+    }
     std::string dataStr = std::string((char *)data, length);
     _cbOnCharacteristicNotification(
         idFromAddress(client->getPeerAddress()),
@@ -386,7 +449,63 @@ void BLEApi::_onCharacteristicNotification(NimBLERemoteCharacteristic *character
   }
 }
 
-bool BLEApi::addConnection(BLEPeripheralID id, NimBLEClient *device)
+void BLEApi::setAddressType(BLEPeripheralID id, uint8_t type)
+{
+  uint32_t now = millis();
+  portENTER_CRITICAL(&addressTypesMux);
+  int emptyIdx = -1;
+  int oldestIdx = 0;
+  uint32_t oldestAge = 0;
+
+  for (int i = 0; i < MAX_ADDRESS_TYPES; i++)
+  {
+    if (addressTypes[i].valid && addressTypes[i].id == id)
+    {
+      addressTypes[i].type = type;
+      addressTypes[i].lastSeen = now;
+      portEXIT_CRITICAL(&addressTypesMux);
+      return;
+    }
+    if (!addressTypes[i].valid && emptyIdx == -1)
+    {
+      emptyIdx = i;
+    }
+    else if (addressTypes[i].valid)
+    {
+      uint32_t age = now - addressTypes[i].lastSeen;
+      if (age >= oldestAge)
+      {
+        oldestAge = age;
+        oldestIdx = i;
+      }
+    }
+  }
+
+  int targetIdx = (emptyIdx != -1) ? emptyIdx : oldestIdx;
+  addressTypes[targetIdx].id = id;
+  addressTypes[targetIdx].type = type;
+  addressTypes[targetIdx].lastSeen = now;
+  addressTypes[targetIdx].valid = true;
+  portEXIT_CRITICAL(&addressTypesMux);
+}
+
+bool BLEApi::getAddressType(BLEPeripheralID id, uint8_t &type)
+{
+  portENTER_CRITICAL(&addressTypesMux);
+  for (int i = 0; i < MAX_ADDRESS_TYPES; i++)
+  {
+    if (addressTypes[i].valid && addressTypes[i].id == id)
+    {
+      type = addressTypes[i].type;
+      portEXIT_CRITICAL(&addressTypesMux);
+      return true;
+    }
+  }
+  portEXIT_CRITICAL(&addressTypesMux);
+  return false;
+}
+
+bool BLEApi::addConnection_locked(BLEPeripheralID id, NimBLEClient *device)
 {
   if (activeConnections < MAX_CLIENT_CONNECTIONS)
   {
@@ -404,13 +523,13 @@ bool BLEApi::addConnection(BLEPeripheralID id, NimBLEClient *device)
   return false;
 }
 
-NimBLEClient *BLEApi::getConnection(BLEPeripheralID id)
+NimBLEClient *BLEApi::getConnection_locked(BLEPeripheralID id)
 {
   if (activeConnections > 0)
   {
     for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
     {
-      if (connections[i].id == id)
+      if (connections[i].device != nullptr && connections[i].id == id)
       {
         return connections[i].device;
       }
@@ -419,19 +538,30 @@ NimBLEClient *BLEApi::getConnection(BLEPeripheralID id)
   return nullptr;
 }
 
-void BLEApi::delConnection(BLEPeripheralID id)
+void BLEApi::delConnection_locked(BLEPeripheralID id)
 {
   if (activeConnections > 0)
   {
     for (auto i = 0; i < MAX_CLIENT_CONNECTIONS; i++)
     {
-      if (connections[i].id == id)
+      if (connections[i].device != nullptr && connections[i].id == id)
       {
         connections[i].device = nullptr;
         activeConnections--;
       }
     }
   }
+}
+
+NimBLEClient *BLEApi::getConnection(BLEPeripheralID id)
+{
+  NimBLEClient *client = nullptr;
+  if (connMutex != nullptr && xSemaphoreTake(connMutex, pdMS_TO_TICKS(50)) == pdTRUE)
+  {
+    client = getConnection_locked(id);
+    xSemaphoreGive(connMutex);
+  }
+  return client;
 }
 
 BLEPeripheralID BLEApi::idFromAddress(NimBLEAddress address)
@@ -441,27 +571,31 @@ BLEPeripheralID BLEApi::idFromAddress(NimBLEAddress address)
   return peripheralUuid;
 }
 
-BLEAddress BLEApi::addressFromId(BLEPeripheralID id)
+NimBLEAddress BLEApi::addressFromId(BLEPeripheralID id)
 {
-  // this is stupid
+  uint8_t addrType = BLE_ADDR_PUBLIC;
+  getAddressType(id, addrType);
+  return addressFromId(id, addrType);
+}
+
+NimBLEAddress BLEApi::addressFromId(BLEPeripheralID id, uint8_t addrType)
+{
   uint8_t address[6];
   std::reverse_copy(id.data(), id.data() + sizeof address, address);
-  return NimBLEAddress(address, addressTypes[id]);
+  return NimBLEAddress(address, addrType);
 }
 
 std::string BLEApi::idToString(BLEPeripheralID id)
 {
   auto size = ESP_BD_ADDR_LEN * 2 + 1;
-  char *res = (char *)malloc(size);
+  char res[size];
   snprintf(res, size, "%02x%02x%02x%02x%02x%02x", id[5], id[4], id[3], id[2], id[1], id[0]);
-  std::string ret(res);
-  free(res);
-  return ret;
+  return std::string(res);
 }
 
 BLEPeripheralID BLEApi::idFromString(const char *idStr)
 {
-  int data[6];
+  int data[6] = {0};
   if (sscanf(idStr, "%2x%2x%2x%2x%2x%2x", &data[5], &data[4], &data[3], &data[2], &data[1], &data[0]) != 6)
   {
     log_e("Error parsing address");

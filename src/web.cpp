@@ -49,8 +49,14 @@ void WebManager::loop()
     }
     rebootNextLoop = true;
   }
-  server->loop();
-  serverSecure->loop();
+  if (server != nullptr)
+  {
+    server->loop();
+  }
+  if (serverSecure != nullptr)
+  {
+    serverSecure->loop();
+  }
 }
 
 bool WebManager::initCertificate()
@@ -178,14 +184,15 @@ void WebManager::handleConfigSet(HTTPRequest *req, HTTPResponse *res)
   res->setHeader("Connection", "close");
 
   size_t idx = 0;
-  // while "not everything read" or "buffer is full"
-  while (!req->requestComplete() && idx < ESP_GW_WEBSERVER_BUFFER_SIZE)
+  // while "not everything read" and "buffer has space for NUL terminator"
+  while (!req->requestComplete() && idx < ESP_GW_WEBSERVER_BUFFER_SIZE - 1)
   {
-    idx += req->readChars((char *)buffer + idx, ESP_GW_WEBSERVER_BUFFER_SIZE - idx);
+    idx += req->readChars((char *)buffer + idx, ESP_GW_WEBSERVER_BUFFER_SIZE - 1 - idx);
   }
 
   if (!req->requestComplete())
   {
+    buffer[idx] = '\0';
     Serial.println("Request entity too large");
     Serial.println((char *)buffer);
     res->setStatusCode(413);
@@ -194,10 +201,10 @@ void WebManager::handleConfigSet(HTTPRequest *req, HTTPResponse *res)
     return;
   }
 
-  buffer[idx + 1] = '\0';
+  buffer[idx] = '\0';
 
   StaticJsonDocument<128> config;
-  DeserializationError error = deserializeJson(config, buffer, idx + 1);
+  DeserializationError error = deserializeJson(config, buffer, idx);
 
   if (error != DeserializationError::Ok)
   { //Check for errors in parsing

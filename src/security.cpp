@@ -45,16 +45,20 @@ void Security::getKey(uint8_t *aesKey) {
 
 void Security::generateIV(uint8_t IV[BLOCK_SIZE])
 {
-  uint8_t localIV[BLOCK_SIZE];
-  esp_fill_random(localIV, BLOCK_SIZE);
-  for (uint8_t i = 0; i < BLOCK_SIZE; i++)
+  esp_fill_random(IV, BLOCK_SIZE);
+  bool allZero = true;
+  for (size_t i = 0; i < BLOCK_SIZE; i++)
   {
-    uint8_t nib1 = (localIV[i] >> 4) & 0x0F;
-    uint8_t nib2 = (localIV[i] >> 0) & 0x0F;
-    IV[i * 2 + 0] = nib1 < 0xA ? '0' + nib1 : 'A' + nib1 - 0xA;
-    IV[i * 2 + 1] = nib2 < 0xA ? '0' + nib2 : 'A' + nib2 - 0xA;
+    if (IV[i] != 0x00)
+    {
+      allZero = false;
+      break;
+    }
   }
-  IV[BLOCK_SIZE] = '\0';
+  if (allZero)
+  {
+    IV[0] = 0x01;
+  }
 }
 
 size_t Security::getPadedSize(size_t dataLength)
@@ -113,7 +117,7 @@ uint8_t Security::fromHex(const char *data, const size_t dataLength, uint8_t *ou
 
 uint8_t Security::toHex(const uint8_t *data, const size_t dataLength, char *out)
 {
-  for (uint8_t i = 0; i < dataLength; i++)
+  for (size_t i = 0; i < dataLength; i++)
   {
     uint8_t nib1 = (data[i] >> 4) & 0x0F;
     uint8_t nib2 = (data[i] >> 0) & 0x0F;

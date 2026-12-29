@@ -9,13 +9,41 @@
 
 #include <WebSocketsServer.h>
 #include <ArduinoJson.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include "gw_settings.h"
 #include "security.h"
 #include "ble_api.h"
 
+#define BLE_EVENT_QUEUE_SIZE 32
+#define BLE_EVENT_DISCOVER_MIN_FREE 8
+#define AUTH_TIMEOUT_MS 15000
+
 struct PeripheralClient {
   BLEPeripheralID id;
   uint8_t client;
+};
+
+enum BleEventType : uint8_t {
+  BLE_EVT_DISCOVER = 0,
+  BLE_EVT_DISCONNECTED,
+  BLE_EVT_NOTIFICATION
+};
+
+struct BleEvent {
+  BleEventType type;
+  BLEPeripheralID id;
+  uint8_t addressType;
+  int rssi;
+  bool haveTxPower;
+  int8_t txPower;
+  bool isNotify;
+  char address[18];
+  char localName[36];
+  char serviceUuid[37];
+  char characteristicUuid[37];
+  uint8_t *data;
+  size_t dataLen;
 };
 
 typedef uint8_t Challenge[BLOCK_SIZE];
@@ -30,8 +58,14 @@ private:
   static bool ready;
   static Security *sec;
   static WebSocketsServer *ws;
-  // static std::map<uint32_t, std::string> challenges;
   static Challenge challenges[WEBSOCKETS_SERVER_CLIENT_MAX];
+  static uint32_t clientConnectTime[WEBSOCKETS_SERVER_CLIENT_MAX];
+  static QueueHandle_t bleEventQueue;
+  static volatile bool hasAuthClient;
+
+  static void processBleEvents();
+  static void handleDiscoverEvent(const BleEvent *evt);
+  static void updateHasAuthClient();
 
   static void clientDisconnectCleanup(uint8_t client);
   static bool clientCanConnect(uint8_t client, BLEPeripheralID id);

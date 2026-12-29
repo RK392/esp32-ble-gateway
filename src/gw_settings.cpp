@@ -24,9 +24,10 @@ bool GwSettings::init()
 
   if (!prefs.isKey("name"))
   { // default name
-    nameLen = 7;
-    name = "esp32gw";
-    prefs.putBytes("name", name, nameLen);
+    nameLen = 8;
+    name = new char[nameLen];
+    memcpy(name, "esp32gw", nameLen);
+    prefs.putBytes("name", name, nameLen - 1);
   }
   else
   {
@@ -38,9 +39,10 @@ bool GwSettings::init()
 
   if (!prefs.isKey("password"))
   { // default admin password
-    passwordLen = 5;
-    password = "admin";
-    prefs.putBytes("password", password, passwordLen);
+    passwordLen = 6;
+    password = new char[passwordLen];
+    memcpy(password, "admin", passwordLen);
+    prefs.putBytes("password", password, passwordLen - 1);
   }
   else
   {

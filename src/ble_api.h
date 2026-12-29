@@ -8,11 +8,17 @@
 #define MAX_CLIENT_CONNECTIONS 5
 #endif
 
+#ifndef MAX_ADDRESS_TYPES
+#define MAX_ADDRESS_TYPES 64
+#endif
+
 #define CONFIG_BT_NIMBLE_MAX_CONNECTIONS MAX_CLIENT_CONNECTIONS
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <esp_bt_defs.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <functional>
 #include "util.h"
 
@@ -29,10 +35,19 @@ struct BLEConnection
   NimBLEClient *device;
 };
 
+struct AddressTypeEntry
+{
+  BLEPeripheralID id;
+  uint8_t type;
+  uint32_t lastSeen;
+  bool valid;
+};
+
 class BLEApi
 {
 public:
   static void init();
+  static void loop();
   static bool isReady();
   static bool startScan(uint32_t duration = 0, bool active = true);
   static bool stopScan();
@@ -60,7 +75,14 @@ private:
   static NimBLEAdvertisedDeviceCallbacks *_advertisedDeviceCallback;
   static NimBLEClientCallbacks *_clientCallback;
   static NimBLEScan *bleScan;
-  static std::map<BLEPeripheralID, uint8_t> addressTypes;
+  static AddressTypeEntry addressTypes[MAX_ADDRESS_TYPES];
+  static portMUX_TYPE addressTypesMux;
+  static SemaphoreHandle_t connMutex;
+  static NimBLEClient *pendingDeleteClients[MAX_CLIENT_CONNECTIONS * 2];
+  static uint8_t pendingDeleteCount;
+  static void setAddressType(BLEPeripheralID id, uint8_t type);
+  static bool getAddressType(BLEPeripheralID id, uint8_t &type);
+  static NimBLEAddress addressFromId(BLEPeripheralID id, uint8_t addrType);
   static void _onScanFinished(NimBLEScanResults results);
   static void _onCharacteristicNotification(NimBLERemoteCharacteristic *characteristic, uint8_t *data, size_t length, bool isNotify);
   static void _onDeviceFoundProxy(NimBLEAdvertisedDevice *advertisedDevice);
@@ -71,9 +93,10 @@ private:
   static BLECharacteristicNotification _cbOnCharacteristicNotification;
   static BLEConnection connections[MAX_CLIENT_CONNECTIONS];
   static uint8_t activeConnections;
-  static bool addConnection(BLEPeripheralID id, NimBLEClient *device);
+  static bool addConnection_locked(BLEPeripheralID id, NimBLEClient *device);
+  static NimBLEClient *getConnection_locked(BLEPeripheralID id);
+  static void delConnection_locked(BLEPeripheralID id);
   static NimBLEClient *getConnection(BLEPeripheralID id);
-  static void delConnection(BLEPeripheralID id);
 };
 
 #endif
