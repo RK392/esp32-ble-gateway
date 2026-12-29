@@ -41,6 +41,8 @@ struct BleEvent {
   char address[18];
   char localName[36];
   char serviceUuid[37];
+  char serviceUuids[4][37];
+  uint8_t serviceUuidCount;
   char characteristicUuid[37];
   uint8_t *data;
   size_t dataLen;

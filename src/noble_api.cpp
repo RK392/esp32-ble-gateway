@@ -233,6 +233,7 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
     if (ws->connectedClients() == 0)
     {
       BLEApi::stopScan();
+      BLEApi::clearScanServiceFilters();
     }
     meminfo();
   }
@@ -289,8 +290,33 @@ void NobleApi::onWsEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t
           // scan sfuff
           if (strcmp(action, "startScanning") == 0)
           {
-            // TODO: if the scan is already running, send the list of discovered devices
-            // TODO: setup (per connection ?) services filter
+            NimBLEUUID filters[MAX_SCAN_SERVICE_FILTERS];
+            uint8_t filterCount = 0;
+            if (command["serviceUuids"].is<JsonArrayConst>())
+            {
+              JsonArrayConst uuids = command["serviceUuids"].as<JsonArrayConst>();
+              for (JsonVariantConst v : uuids)
+              {
+                if (filterCount >= MAX_SCAN_SERVICE_FILTERS)
+                {
+                  break;
+                }
+                const char *u = v.as<const char *>();
+                if (u != nullptr && strlen(u) > 0)
+                {
+                  if (u[0] == '0' && (u[1] == 'x' || u[1] == 'X'))
+                  {
+                    u += 2;
+                  }
+                  NimBLEUUID parsed = NimBLEUUID(std::string(u));
+                  if (parsed.bitSize() != 0)
+                  {
+                    filters[filterCount++] = parsed;
+                  }
+                }
+              }
+            }
+            BLEApi::setScanServiceFilters(filters, filterCount);
 
             // more or less a hack to allow for passive scanning as noble API does not have such parameter
             const bool active = command["allowDuplicates"];
@@ -467,8 +493,17 @@ void NobleApi::onBLEDeviceFound(NimBLEAdvertisedDevice *advertisedDevice, BLEPer
   }
   if (advertisedDevice->haveServiceUUID())
   {
-    std::string svc = advertisedDevice->getServiceUUID().toString();
-    snprintf(evt->serviceUuid, sizeof(evt->serviceUuid), "%s", svc.c_str());
+    uint8_t svcCount = advertisedDevice->getServiceUUIDCount();
+    if (svcCount > 4)
+    {
+      svcCount = 4;
+    }
+    for (uint8_t i = 0; i < svcCount; i++)
+    {
+      std::string svc = advertisedDevice->getServiceUUID(i).toString();
+      snprintf(evt->serviceUuids[evt->serviceUuidCount], sizeof(evt->serviceUuids[0]), "%s", svc.c_str());
+      evt->serviceUuidCount++;
+    }
   }
   if (advertisedDevice->haveManufacturerData())
   {
@@ -520,10 +555,13 @@ void NobleApi::handleDiscoverEvent(const BleEvent *evt)
   {
     command["advertisement"]["txPowerLevel"] = evt->txPower;
   }
-  if (evt->serviceUuid[0] != '\0')
+  if (evt->serviceUuidCount > 0)
   {
     JsonArray serviceUuids = command["advertisement"].createNestedArray("serviceUuids");
-    serviceUuids.add(evt->serviceUuid);
+    for (uint8_t i = 0; i < evt->serviceUuidCount; i++)
+    {
+      serviceUuids.add(evt->serviceUuids[i]);
+    }
   }
   if (evt->data != nullptr && evt->dataLen > 0)
   {

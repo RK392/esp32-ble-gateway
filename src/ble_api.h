@@ -12,6 +12,10 @@
 #define MAX_ADDRESS_TYPES 64
 #endif
 
+#ifndef MAX_SCAN_SERVICE_FILTERS
+#define MAX_SCAN_SERVICE_FILTERS 8
+#endif
+
 #define CONFIG_BT_NIMBLE_MAX_CONNECTIONS MAX_CLIENT_CONNECTIONS
 
 #include <Arduino.h>
@@ -51,6 +55,8 @@ public:
   static bool isReady();
   static bool startScan(uint32_t duration = 0, bool active = true);
   static bool stopScan();
+  static void setScanServiceFilters(const NimBLEUUID *uuids, uint8_t count);
+  static void clearScanServiceFilters();
   static void onDeviceFound(BLEDeviceFound cb);
   static void onDeviceConnected(BLEDeviceEvent cb);
   static void onDeviceDisconnected(BLEDeviceEvent cb);
@@ -77,6 +83,10 @@ private:
   static NimBLEScan *bleScan;
   static AddressTypeEntry addressTypes[MAX_ADDRESS_TYPES];
   static portMUX_TYPE addressTypesMux;
+  static NimBLEUUID scanServiceFilters[MAX_SCAN_SERVICE_FILTERS];
+  static uint8_t scanServiceFilterCount;
+  static portMUX_TYPE scanFilterMux;
+  static bool matchesScanFilter(NimBLEAdvertisedDevice *advertisedDevice);
   static SemaphoreHandle_t connMutex;
   static NimBLEClient *pendingDeleteClients[MAX_CLIENT_CONNECTIONS * 2];
   static uint8_t pendingDeleteCount;

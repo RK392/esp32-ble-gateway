@@ -11,6 +11,9 @@ BLEAdvertisedDeviceCallbacks *BLEApi::_advertisedDeviceCallback = nullptr;
 BLEClientCallbacks *BLEApi::_clientCallback = nullptr;
 AddressTypeEntry BLEApi::addressTypes[MAX_ADDRESS_TYPES];
 portMUX_TYPE BLEApi::addressTypesMux = portMUX_INITIALIZER_UNLOCKED;
+NimBLEUUID BLEApi::scanServiceFilters[MAX_SCAN_SERVICE_FILTERS];
+uint8_t BLEApi::scanServiceFilterCount = 0;
+portMUX_TYPE BLEApi::scanFilterMux = portMUX_INITIALIZER_UNLOCKED;
 SemaphoreHandle_t BLEApi::connMutex = nullptr;
 NimBLEClient *BLEApi::pendingDeleteClients[MAX_CLIENT_CONNECTIONS * 2];
 uint8_t BLEApi::pendingDeleteCount = 0;
@@ -69,9 +72,12 @@ void BLEApi::init()
     }
     pendingDeleteCount = 0;
     activeConnections = 0;
+    scanServiceFilterCount = 0;
 
     esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
     NimBLEDevice::init("ESP32BLEGW");
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_DEFAULT);
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_SCAN);
     bleScan = NimBLEDevice::getScan();
     _advertisedDeviceCallback = new myAdvertisedDeviceCallbacks();
     bleScan->setAdvertisedDeviceCallbacks(_advertisedDeviceCallback, true);
@@ -181,6 +187,56 @@ bool BLEApi::stopScan()
   return false;
 }
 
+void BLEApi::setScanServiceFilters(const NimBLEUUID *uuids, uint8_t count)
+{
+  if (count > MAX_SCAN_SERVICE_FILTERS)
+  {
+    count = MAX_SCAN_SERVICE_FILTERS;
+  }
+  portENTER_CRITICAL(&scanFilterMux);
+  for (uint8_t i = 0; i < count; i++)
+  {
+    scanServiceFilters[i] = uuids[i];
+  }
+  scanServiceFilterCount = count;
+  portEXIT_CRITICAL(&scanFilterMux);
+}
+
+void BLEApi::clearScanServiceFilters()
+{
+  portENTER_CRITICAL(&scanFilterMux);
+  scanServiceFilterCount = 0;
+  portEXIT_CRITICAL(&scanFilterMux);
+}
+
+bool BLEApi::matchesScanFilter(NimBLEAdvertisedDevice *advertisedDevice)
+{
+  NimBLEUUID localFilters[MAX_SCAN_SERVICE_FILTERS];
+  uint8_t localCount = 0;
+
+  portENTER_CRITICAL(&scanFilterMux);
+  localCount = scanServiceFilterCount;
+  for (uint8_t i = 0; i < localCount; i++)
+  {
+    localFilters[i] = scanServiceFilters[i];
+  }
+  portEXIT_CRITICAL(&scanFilterMux);
+
+  if (localCount == 0)
+  {
+    return true;
+  }
+
+  for (uint8_t i = 0; i < localCount; i++)
+  {
+    if (advertisedDevice->isAdvertisingService(localFilters[i]))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Set a callback for when a device is found
  */
@@ -232,7 +288,8 @@ bool BLEApi::connect(BLEPeripheralID id)
     log_e("Failed to allocate NimBLEClient");
     return false;
   }
-  peripheral->setConnectTimeout(5);
+  peripheral->setConnectTimeout(4);
+  peripheral->setConnectionParams(12, 24, 0, 600);
   do
   {
     uint8_t tryType = knownType ? addrType : ((retry == 2) ? BLE_ADDR_PUBLIC : BLE_ADDR_RANDOM);
@@ -252,8 +309,8 @@ bool BLEApi::connect(BLEPeripheralID id)
     }
     else if (retry > 0)
     {
-      log_i("Retry connection in 500ms");
-      vTaskDelay(500 / portTICK_PERIOD_MS);
+      log_i("Retry connection in 250ms");
+      vTaskDelay(250 / portTICK_PERIOD_MS);
     }
   } while (!connected && retry > 0);
 
@@ -370,6 +427,10 @@ bool BLEApi::writeCharacteristic(BLEPeripheralID id, std::string service, std::s
  */
 void BLEApi::_onDeviceFoundProxy(NimBLEAdvertisedDevice *advertisedDevice)
 {
+  if (!matchesScanFilter(advertisedDevice))
+  {
+    return;
+  }
   BLEPeripheralID id = idFromAddress(advertisedDevice->getAddress());
   setAddressType(id, advertisedDevice->getAddressType());
   if (_cbOnDeviceFound)
